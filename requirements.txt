@@ -24,5 +24,8 @@ fastembed>=0.5.0
 # Ollama Integration
 ollama>=0.1.7
 
+# PDF text extraction
+pypdf>=4.0.0
+
 # Additional utilities
 validators>=0.22.0
