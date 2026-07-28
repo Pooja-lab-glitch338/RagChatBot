@@ -1,31 +1,36 @@
 # Local-RAG Web Intel - Requirements
 # MCA Final Project
-# Compatible with Windows 11 - Python 3.10+
+#
+# Versions are pinned exactly (not >=). langchain has had breaking API
+# changes across major versions (0.1.x -> 1.x removed the chain/memory
+# classes this app was originally built against), so an unpinned install
+# can silently resolve to an incompatible release. These are the exact
+# versions verified to work together.
 
 # Web Framework
-streamlit>=1.32.0
+streamlit==1.60.0
 
 # Web Scraping
-beautifulsoup4>=4.12.3
-requests>=2.31.0
-lxml>=5.1.0
+beautifulsoup4==4.15.0
+requests==2.34.2
+lxml==6.1.1
 
 # AI & LLM Framework
-langchain>=0.1.16
-langchain-community>=0.0.34
-langchain-text-splitters>=0.0.1
+langchain==0.1.16
+langchain-community==0.0.34
+langchain-text-splitters==0.0.1
 
 # Vector Database
-chromadb>=0.4.24
+chromadb==0.4.24
 
 # Embeddings (Local CPU-optimized)
-fastembed>=0.5.0
+fastembed==0.8.0
 
 # Ollama Integration
-ollama>=0.1.7
+ollama==0.6.2
 
 # PDF text extraction
-pypdf>=4.0.0
+pypdf==6.14.2
 
 # Additional utilities
-validators>=0.22.0
+validators==0.35.0

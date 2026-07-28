@@ -50,6 +50,7 @@ import hashlib
 import uuid
 import re
 import json
+import html as html_lib
 from datetime import datetime
 from typing import List, Dict, Tuple, Optional
 import chromadb
@@ -498,6 +499,63 @@ def stream_general_answer(
 # STREAMLIT UI
 # ============================================================================
 
+def inject_custom_css():
+    """
+    Inject scoped CSS for purely decorative elements (cards, chips, sentiment
+    bar) plus a few safe global tweaks (button/chat-bubble rounding). Native
+    Streamlit widgets are never targeted structurally, so their behavior is
+    unaffected — this only changes appearance.
+    """
+    st.markdown("""
+    <style>
+    .stButton > button, .stDownloadButton > button {
+        border-radius: 10px;
+        transition: transform 0.05s ease-in-out;
+    }
+    .stButton > button:hover, .stDownloadButton > button:hover {
+        transform: translateY(-1px);
+    }
+    [data-testid="stChatMessage"] {
+        border-radius: 14px;
+    }
+    .rag-chip {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.4rem;
+        background: #EEF0FB;
+        border: 1px solid #D9DCF5;
+        border-radius: 999px;
+        padding: 0.25rem 0.7rem;
+        margin: 0.15rem 0.25rem 0.15rem 0;
+        font-size: 0.85rem;
+        color: #1E1B4B;
+    }
+    .rag-step-card {
+        background: #FAFAFF;
+        border: 1px solid #E3E5F5;
+        border-radius: 14px;
+        padding: 1rem 1.1rem;
+        height: 100%;
+    }
+    .rag-step-card h4 {
+        margin: 0 0 0.5rem 0;
+        color: #4F46E5;
+    }
+    .rag-sentiment-bar {
+        display: flex;
+        height: 10px;
+        border-radius: 6px;
+        overflow: hidden;
+        margin: 0.35rem 0 0.15rem 0;
+        background: #E5E7EB;
+    }
+    .rag-sentiment-bar .pos { background: #22C55E; }
+    .rag-sentiment-bar .neu { background: #CBD5E1; }
+    .rag-sentiment-bar .neg { background: #EF4444; }
+    </style>
+    """, unsafe_allow_html=True)
+
+
 def initialize_session_state():
     """Initialize Streamlit session state variables."""
     if "messages" not in st.session_state:
@@ -524,191 +582,198 @@ def main():
     # Page configuration
     st.set_page_config(
         page_title="Local-RAG Web Intel",
-        page_icon="🤖",
+        page_icon="🕵️",
         layout="wide",
         initial_sidebar_state="expanded"
     )
-    
+    inject_custom_css()
+
     initialize_session_state()
-    
+
     # Header
-    st.title("🤖 Local-RAG Web Intel")
+    st.title("🕵️ Local-RAG Web Intel")
     st.markdown("*Chat with websites and PDFs using local AI - No external APIs required*")
     
     # Sidebar for URL input
     with st.sidebar:
         st.header("⚙️ Configuration")
-        
-        # Actual Ollama connectivity — used by "Auto" mode and to warn about forced modes
-        actual_ai_mode, available_models = get_ollama_status()
 
-        if actual_ai_mode:
-            st.success("✅ Ollama connected")
-        else:
-            st.warning("⚠️ Ollama not running")
+        with st.container(border=True):
+            # Actual Ollama connectivity — used by "Auto" mode and to warn about forced modes
+            actual_ai_mode, available_models = get_ollama_status()
 
-        # Manual mode override — lets you demo either mode on demand without
-        # actually having to stop Ollama.
-        mode_choice = st.radio(
-            "Chat mode:",
-            options=["Auto", "Force AI", "Force No-AI"],
-            index=0,
-            key="mode_choice",
-            horizontal=True
-        )
+            if actual_ai_mode:
+                st.success("✅ Ollama connected")
+            else:
+                st.warning("⚠️ Ollama not running")
 
-        if mode_choice == "Force AI":
-            ai_mode = True
-        elif mode_choice == "Force No-AI":
-            ai_mode = False
-        else:
-            ai_mode = actual_ai_mode
+            # Manual mode override — lets you demo either mode on demand without
+            # actually having to stop Ollama.
+            mode_choice = st.radio(
+                "Chat mode:",
+                options=["Auto", "Force AI", "Force No-AI"],
+                index=0,
+                key="mode_choice"
+            )
 
-        if ai_mode and not actual_ai_mode:
-            st.error("🚫 AI Mode is forced on, but Ollama isn't reachable — chat will fail until you start it.")
-        elif ai_mode:
-            st.caption("🤖 AI Mode active")
-        else:
-            st.caption("🔍 No-AI (Search) Mode active")
+            if mode_choice == "Force AI":
+                ai_mode = True
+            elif mode_choice == "Force No-AI":
+                ai_mode = False
+            else:
+                ai_mode = actual_ai_mode
 
-        st.markdown("---")
+            if ai_mode and not actual_ai_mode:
+                st.error("🚫 AI Mode is forced on, but Ollama isn't reachable — chat will fail until you start it.")
+            elif ai_mode:
+                st.caption("🤖 AI Mode active")
+            else:
+                st.caption("🔍 No-AI (Search) Mode active")
 
         # Model Selection (only relevant in AI mode)
         selected_model = OLLAMA_MODEL
         if ai_mode:
-            st.subheader("🧠 Model")
-            if available_models:
-                default_index = available_models.index(OLLAMA_MODEL) if OLLAMA_MODEL in available_models else 0
-                selected_model = st.selectbox(
-                    "Choose Ollama model:",
-                    options=available_models,
-                    index=default_index,
-                    key="selected_model"
+            with st.container(border=True):
+                st.subheader("🧠 Model")
+                if available_models:
+                    default_index = available_models.index(OLLAMA_MODEL) if OLLAMA_MODEL in available_models else 0
+                    selected_model = st.selectbox(
+                        "Choose Ollama model:",
+                        options=available_models,
+                        index=default_index,
+                        key="selected_model"
+                    )
+                elif actual_ai_mode:
+                    st.warning("⚠️ No models found. Run `ollama pull llama3`.")
+                else:
+                    st.warning("⚠️ Ollama not reachable — can't list models.")
+
+                st.slider(
+                    "Creativity",
+                    min_value=0.0,
+                    max_value=1.0,
+                    step=0.1,
+                    help="Lower = more focused/factual, higher = more creative",
+                    key="temperature"
                 )
-            elif actual_ai_mode:
-                st.warning("⚠️ No models found. Run `ollama pull llama3`.")
+
+        with st.container(border=True):
+            # Add a website
+            st.subheader("🌐 Add Website")
+            url_input = st.text_input(
+                "Website URL:",
+                placeholder="https://example.com",
+                key="url_input"
+            )
+            add_url_button = st.button("➕ Add Website", type="primary", use_container_width=True)
+
+        with st.container(border=True):
+            # Add PDF(s)
+            st.subheader("📄 Add PDF")
+            uploaded_pdfs = st.file_uploader(
+                "Upload PDF file(s):",
+                type=["pdf"],
+                accept_multiple_files=True,
+                key="pdf_uploader"
+            )
+            add_pdf_button = st.button(
+                "➕ Add PDF(s)", type="primary", use_container_width=True,
+                disabled=not uploaded_pdfs
+            )
+
+        with st.container(border=True):
+            # Knowledge base contents
+            num_sources = len(st.session_state.sources)
+            st.subheader(f"📚 Knowledge Base ({num_sources} source{'s' if num_sources != 1 else ''})")
+            if st.session_state.sources:
+                chips = "".join(
+                    f'<span class="rag-chip">{"🌐" if src["type"] == "url" else "📄"} '
+                    f'{html_lib.escape(src["name"])} · {src["chunks"]} chunks</span>'
+                    for src in st.session_state.sources
+                )
+                st.markdown(chips, unsafe_allow_html=True)
             else:
-                st.warning("⚠️ Ollama not reachable — can't list models.")
+                st.caption("No sources added yet.")
 
-            st.slider(
-                "Creativity",
-                min_value=0.0,
-                max_value=1.0,
-                step=0.1,
-                help="Lower = more focused/factual, higher = more creative",
-                key="temperature"
-            )
+        with st.container(border=True):
+            # Analytics
+            st.subheader("📊 Analytics")
+            duration = datetime.now() - st.session_state.conversation_start
+            minutes = int(duration.total_seconds() / 60)
+            user_msg_count = sum(1 for m in st.session_state.messages if m["role"] == "user")
 
-            st.markdown("---")
+            total_sentiments = sum(st.session_state.sentiment_history.values())
 
-        # Add a website
-        st.subheader("🌐 Add Website")
-        url_input = st.text_input(
-            "Website URL:",
-            placeholder="https://example.com",
-            key="url_input"
-        )
-        add_url_button = st.button("➕ Add Website", type="primary", use_container_width=True)
+            col_msg, col_dur = st.columns(2)
+            with col_msg:
+                st.metric("💬 Messages", user_msg_count)
+            with col_dur:
+                st.metric("⏱️ Duration", f"{minutes} min")
 
-        st.markdown("---")
+            if total_sentiments > 0:
+                pos_pct = st.session_state.sentiment_history["positive"] / total_sentiments * 100
+                neu_pct = st.session_state.sentiment_history["neutral"] / total_sentiments * 100
+                neg_pct = st.session_state.sentiment_history["negative"] / total_sentiments * 100
 
-        # Add PDF(s)
-        st.subheader("📄 Add PDF")
-        uploaded_pdfs = st.file_uploader(
-            "Upload PDF file(s):",
-            type=["pdf"],
-            accept_multiple_files=True,
-            key="pdf_uploader"
-        )
-        add_pdf_button = st.button(
-            "➕ Add PDF(s)", type="primary", use_container_width=True,
-            disabled=not uploaded_pdfs
-        )
+                st.markdown(
+                    f'<div class="rag-sentiment-bar">'
+                    f'<div class="pos" style="width:{pos_pct}%"></div>'
+                    f'<div class="neu" style="width:{neu_pct}%"></div>'
+                    f'<div class="neg" style="width:{neg_pct}%"></div>'
+                    f'</div>',
+                    unsafe_allow_html=True
+                )
+                st.caption(f"😊 {pos_pct:.0f}% · 😐 {neu_pct:.0f}% · 😔 {neg_pct:.0f}%")
+            else:
+                st.caption("Send a message to see your sentiment breakdown here.")
+            if st.session_state.user_name:
+                st.caption(f"👤 Chatting with: {st.session_state.user_name}")
 
-        st.markdown("---")
+            if st.session_state.messages:
+                chat_export = {
+                    "user": st.session_state.user_name,
+                    "start_time": st.session_state.conversation_start.isoformat(),
+                    "messages": st.session_state.messages,
+                    "sentiment_summary": st.session_state.sentiment_history,
+                }
+                st.download_button(
+                    "💾 Export Chat",
+                    data=json.dumps(chat_export, indent=2),
+                    file_name=f"chat_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json",
+                    mime="application/json",
+                    use_container_width=True
+                )
 
-        # Knowledge base contents
-        num_sources = len(st.session_state.sources)
-        st.subheader(f"📚 Knowledge Base ({num_sources} source{'s' if num_sources != 1 else ''})")
-        if st.session_state.sources:
-            for src in st.session_state.sources:
-                icon = "🌐" if src["type"] == "url" else "📄"
-                st.caption(f"{icon} {src['name']} — {src['chunks']} chunks")
-        else:
-            st.caption("No sources added yet.")
+        with st.container(border=True):
+            # Info section
+            st.subheader("ℹ️ About")
+            st.markdown("""
+            **Tech Stack:**
+            - 🧠 AI: Ollama (llama3)
+            - 🗄️ Vector DB: ChromaDB
+            - 🔍 Embeddings: FastEmbed
+            - 🌐 Scraper: BeautifulSoup4
+            - 📄 PDF: pypdf
+            - ⚡ Framework: LangChain
+            """)
 
-        st.markdown("---")
-
-        # Analytics
-        st.subheader("📊 Analytics")
-        duration = datetime.now() - st.session_state.conversation_start
-        minutes = int(duration.total_seconds() / 60)
-        user_msg_count = sum(1 for m in st.session_state.messages if m["role"] == "user")
-
-        total_sentiments = sum(st.session_state.sentiment_history.values())
-        if total_sentiments > 0:
-            pos_pct = st.session_state.sentiment_history["positive"] / total_sentiments * 100
-            neu_pct = st.session_state.sentiment_history["neutral"] / total_sentiments * 100
-            neg_pct = st.session_state.sentiment_history["negative"] / total_sentiments * 100
-        else:
-            pos_pct = neu_pct = neg_pct = 0
-
-        col_msg, col_dur = st.columns(2)
-        with col_msg:
-            st.metric("💬 Messages", user_msg_count)
-        with col_dur:
-            st.metric("⏱️ Duration", f"{minutes} min")
-
-        st.caption(f"😊 Positive: {pos_pct:.0f}% · 😐 Neutral: {neu_pct:.0f}% · 😔 Negative: {neg_pct:.0f}%")
-        if st.session_state.user_name:
-            st.caption(f"👤 Chatting with: {st.session_state.user_name}")
-
-        if st.session_state.messages:
-            chat_export = {
-                "user": st.session_state.user_name,
-                "start_time": st.session_state.conversation_start.isoformat(),
-                "messages": st.session_state.messages,
-                "sentiment_summary": st.session_state.sentiment_history,
-            }
-            st.download_button(
-                "💾 Export Chat",
-                data=json.dumps(chat_export, indent=2),
-                file_name=f"chat_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json",
-                mime="application/json",
-                use_container_width=True
-            )
-
-        st.markdown("---")
-
-        # Info section
-        st.subheader("ℹ️ About")
-        st.markdown("""
-        **Tech Stack:**
-        - 🧠 AI: Ollama (llama3)
-        - 🗄️ Vector DB: ChromaDB
-        - 🔍 Embeddings: FastEmbed
-        - 🌐 Scraper: BeautifulSoup4
-        - 📄 PDF: pypdf
-        - ⚡ Framework: LangChain
-        """)
-
-        # Clear buttons
-        col_a, col_b = st.columns(2)
-        with col_a:
-            if st.button("🗑️ Clear Chat", use_container_width=True):
-                st.session_state.messages = []
-                st.session_state.user_name = None
-                st.session_state.sentiment_history = {"positive": 0, "negative": 0, "neutral": 0}
-                st.session_state.conversation_start = datetime.now()
-                st.rerun()
-        with col_b:
-            if st.button("🧹 Clear KB", use_container_width=True):
-                delete_collection(st.session_state.collection_name)
-                st.session_state.vector_store = None
-                st.session_state.collection_name = None
-                st.session_state.sources = []
-                st.session_state.messages = []
-                st.rerun()
+            # Clear buttons
+            col_a, col_b = st.columns(2)
+            with col_a:
+                if st.button("🗑️ Clear Chat", use_container_width=True):
+                    st.session_state.messages = []
+                    st.session_state.user_name = None
+                    st.session_state.sentiment_history = {"positive": 0, "negative": 0, "neutral": 0}
+                    st.session_state.conversation_start = datetime.now()
+                    st.rerun()
+            with col_b:
+                if st.button("🧹 Clear KB", use_container_width=True):
+                    delete_collection(st.session_state.collection_name)
+                    st.session_state.vector_store = None
+                    st.session_state.collection_name = None
+                    st.session_state.sources = []
+                    st.session_state.messages = []
+                    st.rerun()
     
     # Main content area
 
@@ -909,33 +974,45 @@ def main():
 
     # Onboarding info — shown until the knowledge base has at least one source
     if not has_kb:
-        st.markdown("---")
-        st.markdown("### 🚀 How it works:")
+        st.divider()
+        st.markdown("### 🚀 How it works")
         col1, col2, col3 = st.columns(3)
 
         with col1:
             st.markdown("""
-            **1️⃣ Add Sources**
-            - Paste website URLs
-            - Upload PDF files
-            - Mix as many as you like
-            """)
+            <div class="rag-step-card">
+            <h4>1️⃣ Add Sources</h4>
+            <ul>
+            <li>Paste website URLs</li>
+            <li>Upload PDF files</li>
+            <li>Mix as many as you like</li>
+            </ul>
+            </div>
+            """, unsafe_allow_html=True)
 
         with col2:
             st.markdown("""
-            **2️⃣ AI Processing**
-            - Extracts content
-            - Creates embeddings
-            - Stores in vector DB
-            """)
+            <div class="rag-step-card">
+            <h4>2️⃣ AI Processing</h4>
+            <ul>
+            <li>Extracts content</li>
+            <li>Creates embeddings</li>
+            <li>Stores in vector DB</li>
+            </ul>
+            </div>
+            """, unsafe_allow_html=True)
 
         with col3:
             st.markdown("""
-            **3️⃣ Chat**
-            - Ask questions
-            - Get answers grounded in all your sources
-            - See which source each answer came from
-            """)
+            <div class="rag-step-card">
+            <h4>3️⃣ Chat</h4>
+            <ul>
+            <li>Ask questions</li>
+            <li>Get answers grounded in all your sources</li>
+            <li>See which source each answer came from</li>
+            </ul>
+            </div>
+            """, unsafe_allow_html=True)
 
 
 # ============================================================================
