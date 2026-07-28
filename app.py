@@ -48,7 +48,10 @@ from bs4 import BeautifulSoup
 import validators
 import hashlib
 import uuid
-from typing import List, Dict, Tuple
+import re
+import json
+from datetime import datetime
+from typing import List, Dict, Tuple, Optional
 import chromadb
 from langchain_community.vectorstores import Chroma
 from langchain.text_splitter import RecursiveCharacterTextSplitter
@@ -70,8 +73,35 @@ CHAT_HISTORY_TURNS = 3  # prior Q&A exchanges included as context for the LLM
 # "127.0.0.1" (not "localhost") — resolving "localhost" tries IPv6 first on this
 # machine and takes ~2s to fail before falling back to IPv4 on every request.
 OLLAMA_BASE_URL = "http://127.0.0.1:11434"
+# CPU-only inference is slow per token, so keeping small talk short measurably
+# cuts response time — only substantive questions need a fuller answer.
+CONCISE_INSTRUCTION = (
+    "Keep casual greetings or small talk to one short sentence. "
+    "Only give a longer, detailed answer when the question actually needs it."
+)
 OLLAMA_MODEL = "llama3"
 EMBEDDING_MODEL = "BAAI/bge-small-en-v1.5"  # FastEmbed default model
+DEFAULT_TEMPERATURE = 0.7
+
+# Lexicon-based sentiment detection (kept local/offline, no extra ML dependency).
+# Matched as whole words (see analyze_sentiment) so e.g. "fun" never matches
+# inside "function" — inflected forms (enjoy/enjoying/enjoyed) are listed
+# explicitly since word-boundary matching won't catch them from a shared root.
+POSITIVE_WORDS = [
+    "good", "great", "awesome", "excellent", "amazing", "wonderful", "fantastic",
+    "happy", "love", "loved", "loving", "perfect", "brilliant", "nice", "beautiful",
+    "glad", "excited", "exciting", "enjoy", "enjoying", "enjoyed", "enjoyable",
+    "fun", "cool", "best", "super", "thrilled", "delighted", "delightful",
+    "pleased", "satisfied", "impressed", "grateful", "relaxed", "relaxing",
+    "positive", "yay", "fabulous", "terrific",
+]
+NEGATIVE_WORDS = [
+    "bad", "terrible", "awful", "horrible", "sad", "hate", "hated", "angry",
+    "disappointed", "disappointing", "frustrated", "frustrating", "annoying",
+    "annoyed", "poor", "worst", "worse", "upset", "worried", "worrying", "worries",
+    "dislike", "bored", "boring", "sucks", "sucked", "fail", "failed", "failing",
+    "problem", "depressed", "depressing", "unhappy", "miserable",
+]
 
 # ============================================================================
 # UTILITY FUNCTIONS
@@ -257,6 +287,95 @@ def upsert_source_record(source_name: str, source_type: str, chunk_count: int) -
     st.session_state.sources.append({"name": source_name, "type": source_type, "chunks": chunk_count})
 
 
+def analyze_sentiment(text: str) -> str:
+    """
+    Detect whether a message reads as positive, negative, or neutral, using
+    a simple keyword lexicon (no external ML model needed).
+
+    Args:
+        text (str): The message to analyze
+
+    Returns:
+        str: "positive", "negative", or "neutral"
+    """
+    text_lower = text.lower()
+    # Whole-word matching — plain substring containment would match "fun"
+    # inside "function", "sad" inside a longer unrelated word, etc.
+    words_in_text = set(re.findall(r"[a-z']+", text_lower))
+    positive_count = sum(1 for word in POSITIVE_WORDS if word in words_in_text)
+    negative_count = sum(1 for word in NEGATIVE_WORDS if word in words_in_text)
+
+    if positive_count > negative_count:
+        return "positive"
+    elif negative_count > positive_count:
+        return "negative"
+    return "neutral"
+
+
+def extract_name(text: str) -> Optional[str]:
+    """
+    Try to extract the user's name from a message like "my name is X".
+
+    Args:
+        text (str): The message to check
+
+    Returns:
+        Optional[str]: The extracted name, or None if no pattern matched
+    """
+    patterns = [
+        r"i am ([a-z]+)",
+        r"my name is ([a-z]+)",
+        r"call me ([a-z]+)",
+        r"i'm ([a-z]+)",
+    ]
+    for pattern in patterns:
+        match = re.search(pattern, text, re.IGNORECASE)
+        if match:
+            return match.group(1).capitalize()
+    return None
+
+
+def rule_based_reply(message: str, user_name: Optional[str] = None, sentiment: Optional[str] = None) -> str:
+    """
+    Simple pattern-matching reply used when neither AI nor a knowledge base is
+    available, so the chat still responds to basic conversational input
+    instead of being blocked entirely.
+
+    Args:
+        message (str): The user's message
+        user_name (Optional[str]): The user's name, if known, for a personalized reply
+        sentiment (Optional[str]): Pre-computed sentiment ("positive"/"negative"/"neutral");
+            computed from `message` if not provided
+
+    Returns:
+        str: A canned reply based on simple keyword matching, acknowledging sentiment when relevant
+    """
+    text = message.lower().strip()
+    name_suffix = f", {user_name}" if user_name else ""
+
+    if any(text.startswith(g) for g in ("hi", "hello", "hey", "yo")):
+        return f"Hello{name_suffix}! 👋 I have no AI model and no documents right now, so I can only handle simple greetings."
+    if any(word in text for word in ("bye", "goodbye", "see you")):
+        return f"Goodbye{name_suffix}! 👋"
+    if any(word in text for word in ("thank", "thanks")):
+        return "You're welcome! 😊"
+
+    if sentiment is None:
+        sentiment = analyze_sentiment(message)
+
+    hint = (
+        "Add a website/PDF in the sidebar, or start Ollama (`ollama serve`) and switch "
+        "chat mode to Auto/Force AI, to unlock full answers."
+    )
+
+    if sentiment == "positive":
+        return f"😊 That's great to hear{name_suffix}! I can't chat properly without AI or documents yet, though — {hint}"
+    elif sentiment == "negative":
+        return f"😔 Sorry to hear that{name_suffix}. I wish I could help more, but I don't have AI access right now — {hint}"
+    else:
+        return f"I don't have an AI model or documents to search right now, so I can't answer that yet. {hint}"
+
+
 def retrieve_context(vector_store: Chroma, question: str) -> Tuple[str, List[Document]]:
     """
     Retrieve the chunks most relevant to a question.
@@ -273,27 +392,27 @@ def retrieve_context(vector_store: Chroma, question: str) -> Tuple[str, List[Doc
     return context, docs
 
 
-def stream_llm_answer(model_name: str, context: str, question: str, chat_history: List[Dict[str, str]]):
+def _stream_chat_response(
+    model_name: str,
+    system_prompt: str,
+    question: str,
+    chat_history: List[Dict[str, str]],
+    temperature: float = DEFAULT_TEMPERATURE
+):
     """
-    Stream a generated answer token-by-token from Ollama, grounded in the given context.
+    Stream a response token-by-token from Ollama for a given system prompt.
 
     Args:
         model_name (str): Ollama model to use for generation
-        context (str): Retrieved website content relevant to the question
+        system_prompt (str): Instructions/context that shape how the model should answer
         question (str): The user's current question
         chat_history (List[Dict[str, str]]): Prior {"role", "content"} messages for conversational context
+        temperature (float): Model creativity — lower is more focused, higher is more creative
 
     Yields:
         str: Incremental text chunks as the model generates them
     """
-    llm = ChatOllama(model=model_name, temperature=0.7, base_url=OLLAMA_BASE_URL)
-
-    system_prompt = (
-        "You are a helpful assistant answering questions about a specific website. "
-        "Use ONLY the context below to answer — if the answer isn't in the context, "
-        "say you don't know.\n\n"
-        f"Context:\n{context}"
-    )
+    llm = ChatOllama(model=model_name, temperature=temperature, base_url=OLLAMA_BASE_URL)
 
     messages = [SystemMessage(content=system_prompt)]
     for msg in chat_history[-(CHAT_HISTORY_TURNS * 2):]:
@@ -306,6 +425,73 @@ def stream_llm_answer(model_name: str, context: str, question: str, chat_history
     for chunk in llm.stream(messages):
         if chunk.content:
             yield chunk.content
+
+
+def _name_instruction(user_name: Optional[str]) -> str:
+    """Build a short system-prompt clause telling the model the user's name, if known."""
+    if not user_name:
+        return ""
+    return f" The user's name is {user_name} — address them by name when it feels natural."
+
+
+def stream_llm_answer(
+    model_name: str,
+    context: str,
+    question: str,
+    chat_history: List[Dict[str, str]],
+    temperature: float = DEFAULT_TEMPERATURE,
+    user_name: Optional[str] = None
+):
+    """
+    Stream an answer grounded in retrieved context (RAG mode — a knowledge base exists).
+
+    Args:
+        model_name (str): Ollama model to use for generation
+        context (str): Retrieved content relevant to the question
+        question (str): The user's current question
+        chat_history (List[Dict[str, str]]): Prior {"role", "content"} messages for conversational context
+        temperature (float): Model creativity — lower is more focused, higher is more creative
+        user_name (Optional[str]): The user's name, if known, for personalized replies
+
+    Yields:
+        str: Incremental text chunks as the model generates them
+    """
+    system_prompt = (
+        "You are a helpful assistant answering questions about a specific website. "
+        "Use ONLY the context below to answer — if the answer isn't in the context, "
+        "say you don't know. " + CONCISE_INSTRUCTION + _name_instruction(user_name) + "\n\n"
+        f"Context:\n{context}"
+    )
+    yield from _stream_chat_response(model_name, system_prompt, question, chat_history, temperature)
+
+
+def stream_general_answer(
+    model_name: str,
+    question: str,
+    chat_history: List[Dict[str, str]],
+    temperature: float = DEFAULT_TEMPERATURE,
+    user_name: Optional[str] = None
+):
+    """
+    Stream a general-purpose answer when no knowledge base has been added yet.
+
+    Args:
+        model_name (str): Ollama model to use for generation
+        question (str): The user's current question
+        chat_history (List[Dict[str, str]]): Prior {"role", "content"} messages for conversational context
+        temperature (float): Model creativity — lower is more focused, higher is more creative
+        user_name (Optional[str]): The user's name, if known, for personalized replies
+
+    Yields:
+        str: Incremental text chunks as the model generates them
+    """
+    system_prompt = (
+        "You are a helpful general-purpose AI assistant. No website or PDF has been "
+        "added yet, so answer from your own general knowledge. If relevant, mention "
+        "that adding a source in the sidebar lets you answer questions about that "
+        "specific content instead. " + CONCISE_INSTRUCTION + _name_instruction(user_name)
+    )
+    yield from _stream_chat_response(model_name, system_prompt, question, chat_history, temperature)
 
 
 # ============================================================================
@@ -322,6 +508,14 @@ def initialize_session_state():
         st.session_state.collection_name = None
     if "sources" not in st.session_state:
         st.session_state.sources = []  # List[{"name": str, "type": "url"|"pdf", "chunks": int}]
+    if "temperature" not in st.session_state:
+        st.session_state.temperature = DEFAULT_TEMPERATURE
+    if "user_name" not in st.session_state:
+        st.session_state.user_name = None
+    if "sentiment_history" not in st.session_state:
+        st.session_state.sentiment_history = {"positive": 0, "negative": 0, "neutral": 0}
+    if "conversation_start" not in st.session_state:
+        st.session_state.conversation_start = datetime.now()
 
 
 def main():
@@ -345,18 +539,37 @@ def main():
     with st.sidebar:
         st.header("⚙️ Configuration")
         
-        # Check Ollama connection — determines AI mode vs. No-AI (search-only) mode
-        ai_mode, available_models = get_ollama_status()
+        # Actual Ollama connectivity — used by "Auto" mode and to warn about forced modes
+        actual_ai_mode, available_models = get_ollama_status()
 
-        if ai_mode:
-            st.success("✅ Ollama connected — 🤖 AI Mode")
+        if actual_ai_mode:
+            st.success("✅ Ollama connected")
         else:
-            st.warning("⚠️ Ollama not running — 🔍 No-AI Mode")
-            st.caption(
-                "You can still add sources and search your knowledge base — "
-                "answers will be relevant passages instead of AI-generated text. "
-                "Start Ollama (`ollama serve`) to switch to AI mode automatically."
-            )
+            st.warning("⚠️ Ollama not running")
+
+        # Manual mode override — lets you demo either mode on demand without
+        # actually having to stop Ollama.
+        mode_choice = st.radio(
+            "Chat mode:",
+            options=["Auto", "Force AI", "Force No-AI"],
+            index=0,
+            key="mode_choice",
+            horizontal=True
+        )
+
+        if mode_choice == "Force AI":
+            ai_mode = True
+        elif mode_choice == "Force No-AI":
+            ai_mode = False
+        else:
+            ai_mode = actual_ai_mode
+
+        if ai_mode and not actual_ai_mode:
+            st.error("🚫 AI Mode is forced on, but Ollama isn't reachable — chat will fail until you start it.")
+        elif ai_mode:
+            st.caption("🤖 AI Mode active")
+        else:
+            st.caption("🔍 No-AI (Search) Mode active")
 
         st.markdown("---")
 
@@ -372,8 +585,19 @@ def main():
                     index=default_index,
                     key="selected_model"
                 )
-            else:
+            elif actual_ai_mode:
                 st.warning("⚠️ No models found. Run `ollama pull llama3`.")
+            else:
+                st.warning("⚠️ Ollama not reachable — can't list models.")
+
+            st.slider(
+                "Creativity",
+                min_value=0.0,
+                max_value=1.0,
+                step=0.1,
+                help="Lower = more focused/factual, higher = more creative",
+                key="temperature"
+            )
 
             st.markdown("---")
 
@@ -415,6 +639,47 @@ def main():
 
         st.markdown("---")
 
+        # Analytics
+        st.subheader("📊 Analytics")
+        duration = datetime.now() - st.session_state.conversation_start
+        minutes = int(duration.total_seconds() / 60)
+        user_msg_count = sum(1 for m in st.session_state.messages if m["role"] == "user")
+
+        total_sentiments = sum(st.session_state.sentiment_history.values())
+        if total_sentiments > 0:
+            pos_pct = st.session_state.sentiment_history["positive"] / total_sentiments * 100
+            neu_pct = st.session_state.sentiment_history["neutral"] / total_sentiments * 100
+            neg_pct = st.session_state.sentiment_history["negative"] / total_sentiments * 100
+        else:
+            pos_pct = neu_pct = neg_pct = 0
+
+        col_msg, col_dur = st.columns(2)
+        with col_msg:
+            st.metric("💬 Messages", user_msg_count)
+        with col_dur:
+            st.metric("⏱️ Duration", f"{minutes} min")
+
+        st.caption(f"😊 Positive: {pos_pct:.0f}% · 😐 Neutral: {neu_pct:.0f}% · 😔 Negative: {neg_pct:.0f}%")
+        if st.session_state.user_name:
+            st.caption(f"👤 Chatting with: {st.session_state.user_name}")
+
+        if st.session_state.messages:
+            chat_export = {
+                "user": st.session_state.user_name,
+                "start_time": st.session_state.conversation_start.isoformat(),
+                "messages": st.session_state.messages,
+                "sentiment_summary": st.session_state.sentiment_history,
+            }
+            st.download_button(
+                "💾 Export Chat",
+                data=json.dumps(chat_export, indent=2),
+                file_name=f"chat_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json",
+                mime="application/json",
+                use_container_width=True
+            )
+
+        st.markdown("---")
+
         # Info section
         st.subheader("ℹ️ About")
         st.markdown("""
@@ -432,6 +697,9 @@ def main():
         with col_a:
             if st.button("🗑️ Clear Chat", use_container_width=True):
                 st.session_state.messages = []
+                st.session_state.user_name = None
+                st.session_state.sentiment_history = {"positive": 0, "negative": 0, "neutral": 0}
+                st.session_state.conversation_start = datetime.now()
                 st.rerun()
         with col_b:
             if st.button("🧹 Clear KB", use_container_width=True):
@@ -504,84 +772,144 @@ def main():
                 st.success(f"✅ Added {len(uploaded_pdfs)} PDF(s)")
             st.rerun()
     
-    # Chat interface
-    if st.session_state.vector_store is not None:
-        mode_label = "🤖 AI Mode" if ai_mode else "🔍 No-AI (Search) Mode"
-        st.markdown(f"### 💬 Chat with your Knowledge Base — {mode_label}")
+    # Chat interface — always available. What happens depends on what's ready:
+    # AI + knowledge base -> grounded RAG answers
+    # AI only             -> general chat, no document grounding
+    # knowledge base only -> semantic search, no AI generation
+    # neither             -> basic rule-based replies (greetings etc.)
+    has_kb = st.session_state.vector_store is not None
 
-        # Display chat history
-        for message in st.session_state.messages:
-            with st.chat_message(message["role"]):
-                st.markdown(message["content"])
+    # A single mode badge, reused in the header AND the (always-pinned-to-bottom)
+    # chat input placeholder — so the active mode stays visible no matter how
+    # far you've scrolled, instead of only showing at the top of the page.
+    if ai_mode and has_kb:
+        mode_badge = "🤖 AI"
+    elif ai_mode and not has_kb:
+        mode_badge = "🤖 AI (general)"
+    elif not ai_mode and has_kb:
+        mode_badge = "🔍 Search"
+    else:
+        mode_badge = "⚙️ Basic"
 
-        # Chat input
-        if prompt := st.chat_input("Ask a question about your sources..."):
-            # Add user message to chat history
-            st.session_state.messages.append({"role": "user", "content": prompt})
+    if has_kb:
+        st.markdown(f"### 💬 Chat with your Knowledge Base — {mode_badge} Mode")
+    elif ai_mode:
+        st.markdown(f"### 💬 General Chat — {mode_badge} Mode (no sources added yet)")
+        st.caption("Add a website or PDF in the sidebar to chat with your own documents instead.")
+    else:
+        st.markdown(f"### 💬 Chat — {mode_badge} Mode (basic replies only)")
+        st.caption(
+            "No AI model and no documents yet, so I can only handle simple greetings. "
+            "Add a source, or start Ollama and switch chat mode to Auto/Force AI, to unlock real answers."
+        )
 
-            # Display user message
-            with st.chat_message("user"):
-                st.markdown(prompt)
+    # Display chat history
+    for message in st.session_state.messages:
+        with st.chat_message(message["role"]):
+            st.markdown(message["content"])
 
-            # Generate a response
-            with st.chat_message("assistant"):
-                if ai_mode:
-                    # AI Mode: retrieve context, then stream the generated answer
+    # Chat input — the mode badge is embedded in the placeholder itself, since
+    # this widget stays pinned to the bottom of the page regardless of scroll.
+    if prompt := st.chat_input(f"Ask a question... [{mode_badge} mode]"):
+        # Add user message to chat history
+        st.session_state.messages.append({"role": "user", "content": prompt})
+
+        # Lightweight, offline analysis — runs regardless of AI/KB availability
+        sentiment = analyze_sentiment(prompt)
+        st.session_state.sentiment_history[sentiment] += 1
+        detected_name = extract_name(prompt)
+        if detected_name:
+            st.session_state.user_name = detected_name
+
+        # Display user message
+        with st.chat_message("user"):
+            st.markdown(prompt)
+
+        # Generate a response
+        with st.chat_message("assistant"):
+            if ai_mode and has_kb:
+                # AI Mode with a knowledge base: retrieve context, then stream a grounded answer
+                try:
+                    with st.spinner("🔍 Retrieving relevant context..."):
+                        context, source_docs = retrieve_context(st.session_state.vector_store, prompt)
+
+                    history_for_prompt = st.session_state.messages[:-1]  # exclude the current question
+                    answer = st.write_stream(
+                        stream_llm_answer(
+                            selected_model, context, prompt, history_for_prompt,
+                            st.session_state.temperature, st.session_state.user_name
+                        )
+                    )
+
+                    if source_docs:
+                        with st.expander("📚 View Sources"):
+                            for i, doc in enumerate(source_docs, 1):
+                                st.markdown(f"**Source {i}:** _{doc.metadata.get('source', 'unknown')}_")
+                                st.text(doc.page_content[:200] + "...")
+                                st.markdown("---")
+
+                    st.session_state.messages.append({"role": "assistant", "content": answer})
+
+                except Exception as e:
+                    error_msg = f"❌ Error generating response: {str(e)}"
+                    st.error(error_msg)
+                    st.session_state.messages.append({"role": "assistant", "content": error_msg})
+
+            elif ai_mode and not has_kb:
+                # AI Mode with no knowledge base yet: general chat, no grounding
+                try:
+                    history_for_prompt = st.session_state.messages[:-1]  # exclude the current question
+                    answer = st.write_stream(
+                        stream_general_answer(
+                            selected_model, prompt, history_for_prompt,
+                            st.session_state.temperature, st.session_state.user_name
+                        )
+                    )
+                    st.session_state.messages.append({"role": "assistant", "content": answer})
+
+                except Exception as e:
+                    error_msg = f"❌ Error generating response: {str(e)}"
+                    st.error(error_msg)
+                    st.session_state.messages.append({"role": "assistant", "content": error_msg})
+
+            elif not ai_mode and has_kb:
+                # No-AI Mode with a knowledge base: no LLM available, fall back
+                # to semantic search and show the raw matching passages.
+                with st.spinner("🔍 Searching..."):
                     try:
-                        with st.spinner("🔍 Retrieving relevant context..."):
-                            context, source_docs = retrieve_context(st.session_state.vector_store, prompt)
-
-                        history_for_prompt = st.session_state.messages[:-1]  # exclude the current question
-                        answer = st.write_stream(
-                            stream_llm_answer(selected_model, context, prompt, history_for_prompt)
+                        results = st.session_state.vector_store.similarity_search(
+                            prompt, k=TOP_K_RETRIEVAL
                         )
 
-                        if source_docs:
-                            with st.expander("📚 View Sources"):
-                                for i, doc in enumerate(source_docs, 1):
-                                    st.markdown(f"**Source {i}:** _{doc.metadata.get('source', 'unknown')}_")
-                                    st.text(doc.page_content[:200] + "...")
-                                    st.markdown("---")
+                        if not results:
+                            answer = "No matching content found for that query."
+                        else:
+                            parts = [
+                                "*🔍 No-AI mode: showing the most relevant passages "
+                                "from the site (not AI-generated).*"
+                            ]
+                            for i, doc in enumerate(results, 1):
+                                source = doc.metadata.get("source", "unknown")
+                                parts.append(f"**Match {i}** _(from {source})_\n\n{doc.page_content.strip()}")
+                            answer = "\n\n---\n\n".join(parts)
 
+                        st.markdown(answer)
                         st.session_state.messages.append({"role": "assistant", "content": answer})
 
                     except Exception as e:
-                        error_msg = f"❌ Error generating response: {str(e)}"
+                        error_msg = f"❌ Error searching content: {str(e)}"
                         st.error(error_msg)
                         st.session_state.messages.append({"role": "assistant", "content": error_msg})
-                else:
-                    # No-AI Mode: no LLM available, fall back to semantic search
-                    # over the indexed content and show the raw matching passages.
-                    with st.spinner("🔍 Searching..."):
-                        try:
-                            results = st.session_state.vector_store.similarity_search(
-                                prompt, k=TOP_K_RETRIEVAL
-                            )
 
-                            if not results:
-                                answer = "No matching content found for that query."
-                            else:
-                                parts = [
-                                    "*🔍 No-AI mode: showing the most relevant passages "
-                                    "from the site (not AI-generated).*"
-                                ]
-                                for i, doc in enumerate(results, 1):
-                                    source = doc.metadata.get("source", "unknown")
-                                    parts.append(f"**Match {i}** _(from {source})_\n\n{doc.page_content.strip()}")
-                                answer = "\n\n---\n\n".join(parts)
+            else:
+                # No AI and no knowledge base: simple rule-based replies only
+                answer = rule_based_reply(prompt, st.session_state.user_name, sentiment)
+                st.markdown(answer)
+                st.session_state.messages.append({"role": "assistant", "content": answer})
 
-                            st.markdown(answer)
-                            st.session_state.messages.append({"role": "assistant", "content": answer})
-
-                        except Exception as e:
-                            error_msg = f"❌ Error searching content: {str(e)}"
-                            st.error(error_msg)
-                            st.session_state.messages.append({"role": "assistant", "content": error_msg})
-
-    else:
-        # Welcome message when the knowledge base is empty
-        st.info("👈 Add a website URL or upload PDF(s) in the sidebar to start building your knowledge base.")
-
+    # Onboarding info — shown until the knowledge base has at least one source
+    if not has_kb:
+        st.markdown("---")
         st.markdown("### 🚀 How it works:")
         col1, col2, col3 = st.columns(3)
 
