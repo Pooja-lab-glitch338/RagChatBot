@@ -1,0 +1,28 @@
+# Local-RAG Web Intel - Requirements
+# MCA Final Project
+# Compatible with Windows 11 - Python 3.10+
+
+# Web Framework
+streamlit>=1.32.0
+
+# Web Scraping
+beautifulsoup4>=4.12.3
+requests>=2.31.0
+lxml>=5.1.0
+
+# AI & LLM Framework
+langchain>=0.1.16
+langchain-community>=0.0.34
+langchain-text-splitters>=0.0.1
+
+# Vector Database
+chromadb>=0.4.24
+
+# Embeddings (Local CPU-optimized)
+fastembed>=0.5.0
+
+# Ollama Integration
+ollama>=0.1.7
+
+# Additional utilities
+validators>=0.22.0
