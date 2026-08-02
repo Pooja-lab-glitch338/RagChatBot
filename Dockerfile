@@ -2,7 +2,10 @@ FROM python:3.11-slim
 
 # --- Ollama (installed as root, binary lands in /usr/local/bin for all users) ---
 # curl is kept (not purged) -- entrypoint.sh uses it for the readiness check at runtime.
-RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates \
+# build-essential is included for ARM/aarch64 hosts (e.g. Oracle Cloud's free
+# Ampere A1 tier), where some Python deps (chroma-hnswlib, etc.) may not have
+# a prebuilt wheel and need to compile from source.
+RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates build-essential \
     && curl -fsSL https://ollama.com/install.sh | sh \
     && rm -rf /var/lib/apt/lists/*
 

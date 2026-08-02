@@ -5,3 +5,5 @@ venv/
 chroma_db/
 streamlit.log
 .env
+cloudflared.exe
+cloudflared.log

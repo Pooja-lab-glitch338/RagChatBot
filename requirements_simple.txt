@@ -1,4 +1,0 @@
-# Simple ChatBot - Requirements
-# Minimal dependencies for basic chatbot
-
-streamlit>=1.32.0
