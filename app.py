@@ -43,6 +43,7 @@ BENEFITS OF THIS ARCHITECTURE:
 """
 
 import streamlit as st
+import streamlit.components.v1 as components
 import requests
 from bs4 import BeautifulSoup
 import validators
@@ -63,6 +64,7 @@ from langchain_community.embeddings.fastembed import FastEmbedEmbeddings
 from langchain.schema import Document
 from langchain_core.messages import HumanMessage, AIMessage, SystemMessage
 from pypdf import PdfReader
+from urllib.parse import urlparse, urljoin
 import traceback
 
 # ============================================================================
@@ -73,6 +75,7 @@ CHUNK_SIZE = 1000
 CHUNK_OVERLAP = 100
 TOP_K_RETRIEVAL = 3
 CHAT_HISTORY_TURNS = 3  # prior Q&A exchanges included as context for the LLM
+MAX_CRAWL_PAGES = 15  # hard cap on same-site crawling, regardless of what the UI requests
 # "127.0.0.1" (not "localhost") — resolving "localhost" tries IPv6 first on this
 # machine and takes ~2s to fail before falling back to IPv4 on every request.
 OLLAMA_BASE_URL = "http://127.0.0.1:11434"
@@ -130,52 +133,121 @@ def get_ollama_status() -> Tuple[bool, List[str]]:
         return False, []
 
 
+SCRAPE_HEADERS = {
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
+}
+
+
+def _extract_clean_text(soup: BeautifulSoup) -> str:
+    """
+    Strip navigation chrome from parsed HTML and return normalized text.
+
+    Shared by scrape_website() and crawl_website() so both apply identical
+    cleaning rules.
+
+    Args:
+        soup (BeautifulSoup): Parsed HTML to extract text from
+
+    Returns:
+        str: Cleaned, whitespace-normalized text
+    """
+    for tag in soup(["script", "style", "nav", "footer", "header"]):
+        tag.decompose()
+
+    text = soup.get_text(separator=' ', strip=True)
+    lines = (line.strip() for line in text.splitlines())
+    chunks = (phrase.strip() for line in lines for phrase in line.split("  "))
+    return ' '.join(chunk for chunk in chunks if chunk)
+
+
 def scrape_website(url: str) -> str:
     """
     Scrape and extract text content from a given URL.
-    
+
     Args:
         url (str): The URL to scrape
-        
+
     Returns:
         str: Extracted text content
-        
+
     Raises:
         Exception: If scraping fails
     """
     try:
-        # Add headers to mimic a browser request
-        headers = {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
-        }
-        
-        response = requests.get(url, headers=headers, timeout=10)
+        response = requests.get(url, headers=SCRAPE_HEADERS, timeout=10)
         response.raise_for_status()
-        
-        # Parse HTML content
+
         soup = BeautifulSoup(response.content, 'lxml')
-        
-        # Remove script and style elements
-        for script in soup(["script", "style", "nav", "footer", "header"]):
-            script.decompose()
-        
-        # Extract text
-        text = soup.get_text(separator=' ', strip=True)
-        
-        # Clean up whitespace
-        lines = (line.strip() for line in text.splitlines())
-        chunks = (phrase.strip() for line in lines for phrase in line.split("  "))
-        text = ' '.join(chunk for chunk in chunks if chunk)
-        
+        text = _extract_clean_text(soup)
+
         if not text or len(text) < 100:
             raise Exception("Insufficient content extracted from website")
-        
+
         return text
-    
+
     except requests.exceptions.RequestException as e:
         raise Exception(f"Failed to fetch URL: {str(e)}")
     except Exception as e:
         raise Exception(f"Error during scraping: {str(e)}")
+
+
+def crawl_website(start_url: str, max_pages: int = 5) -> List[Tuple[str, str]]:
+    """
+    Breadth-first crawl of same-domain pages reachable from start_url.
+
+    Only follows links that share start_url's domain, and stops once
+    max_pages (capped at MAX_CRAWL_PAGES) have been collected. A page that
+    fails to fetch or yields too little text is skipped rather than aborting
+    the whole crawl — one broken link on a site shouldn't block every other
+    page on it from being added.
+
+    Args:
+        start_url (str): The page to start crawling from
+        max_pages (int): Maximum number of pages to collect (capped at MAX_CRAWL_PAGES)
+
+    Returns:
+        List[Tuple[str, str]]: (page_url, extracted_text) for every page that yielded usable content
+    """
+    max_pages = min(max_pages, MAX_CRAWL_PAGES)
+    # Normalize the seed URL the same way discovered links are normalized below,
+    # so e.g. "example.com/" and "example.com" (found via a homepage link) are
+    # recognized as the same page instead of being crawled twice.
+    start_url = start_url.split("#")[0].rstrip("/")
+    domain = urlparse(start_url).netloc
+
+    visited: set = set()
+    queue: List[str] = [start_url]
+    pages: List[Tuple[str, str]] = []
+
+    while queue and len(pages) < max_pages:
+        url = queue.pop(0)
+        if url in visited:
+            continue
+        visited.add(url)
+
+        try:
+            response = requests.get(url, headers=SCRAPE_HEADERS, timeout=10)
+            response.raise_for_status()
+            if "text/html" not in response.headers.get("Content-Type", ""):
+                continue
+
+            soup = BeautifulSoup(response.content, 'lxml')
+
+            # Discover more same-domain links to visit before stripping nav/footer
+            # (real site navigation, where most internal links live, is exactly
+            # what gets stripped for text-extraction purposes below).
+            for a in soup.find_all("a", href=True):
+                link = urljoin(url, a["href"]).split("#")[0].rstrip("/")
+                if urlparse(link).netloc == domain and link not in visited and link not in queue:
+                    queue.append(link)
+
+            text = _extract_clean_text(soup)
+            if text and len(text) >= 100:
+                pages.append((url, text))
+        except Exception:
+            continue
+
+    return pages
 
 
 def extract_pdf_text(uploaded_file) -> str:
@@ -311,6 +383,8 @@ def remove_source_from_knowledge_base(source_name: str) -> None:
         st.session_state.collection_name = None
 
     st.session_state.messages = []  # Knowledge base changed, reset chat
+    st.session_state.feedback = {}
+    st.session_state.current_followups = []
 
 
 def get_source_chunks(vector_store: Chroma, source_name: str) -> List[Document]:
@@ -771,20 +845,46 @@ def initialize_session_state():
         st.session_state.sentiment_history = {"positive": 0, "negative": 0, "neutral": 0}
     if "conversation_start" not in st.session_state:
         st.session_state.conversation_start = datetime.now()
+    if "feedback" not in st.session_state:
+        st.session_state.feedback = {}  # Dict[int message index, "up"|"down"]
+    if "current_followups" not in st.session_state:
+        st.session_state.current_followups = []
 
 
-def _render_followup_chips(model_name: str, question: str, answer: str) -> None:
+def _prepare_followups(model_name: str, question: str, answer: str) -> None:
     """
-    Show clickable follow-up question suggestions under an answer. Clicking
-    one queues it as the next prompt (via session state + rerun) so it's
-    processed exactly like the user had typed and submitted it themselves.
+    Compute follow-up question suggestions and store them in session state
+    for _render_followup_chips() to display.
+
+    This has to be split from rendering (rather than showing the buttons
+    immediately, right here) for a real correctness reason, not just style:
+    Streamlit only detects a button click on the exact rerun where that
+    button widget is re-created. This function only runs inside the
+    transient `if prompt:` block, which is only true once per submitted
+    question — so a button built here would vanish from the very next
+    rerun onward (including the one triggered by clicking it!), and the
+    click would silently do nothing. Storing the suggestions in session
+    state lets them be rendered unconditionally on every rerun instead.
 
     Args:
         model_name (str): Ollama model to use for generating suggestions
         question (str): The question just asked
         answer (str): The answer just given
     """
-    followups = generate_followups(model_name, question, answer, st.session_state.temperature)
+    st.session_state.current_followups = generate_followups(
+        model_name, question, answer, st.session_state.temperature
+    )
+
+
+def _render_followup_chips() -> None:
+    """
+    Render any pending follow-up suggestions from session state as clickable
+    chips. Called unconditionally on every rerun (not gated behind
+    `if prompt:`) so a click is reliably registered the moment it happens.
+    Clicking one queues it as the next prompt (via session state + rerun) so
+    it's processed exactly like the user had typed and submitted it themselves.
+    """
+    followups = st.session_state.current_followups
     if not followups:
         return
 
@@ -792,9 +892,203 @@ def _render_followup_chips(model_name: str, question: str, answer: str) -> None:
     cols = st.columns(len(followups))
     for i, followup in enumerate(followups):
         with cols[i]:
-            if st.button(followup, key=f"followup_{len(st.session_state.messages)}_{i}"):
+            if st.button(followup, key=f"followup_{i}"):
                 st.session_state.pending_prompt = followup
+                st.session_state.current_followups = []
                 st.rerun()
+
+
+def _render_feedback_buttons(msg_index: int) -> None:
+    """
+    Show 👍/👎 rating buttons for one assistant message, and record the vote
+    in session state keyed by that message's index. Rendered both right after
+    a message is generated and again every time chat history is redisplayed,
+    so a rating persists and can be given on any past answer, not just the
+    newest one.
+
+    Args:
+        msg_index (int): Index of the message in st.session_state.messages
+    """
+    current = st.session_state.feedback.get(msg_index)
+    col_up, col_down, _ = st.columns([1, 1, 10])
+    with col_up:
+        label = "👍" if current != "up" else "✅👍"
+        if st.button(label, key=f"fb_up_{msg_index}", help="Good answer"):
+            st.session_state.feedback[msg_index] = "up"
+            st.rerun()
+    with col_down:
+        label = "👎" if current != "down" else "✅👎"
+        if st.button(label, key=f"fb_down_{msg_index}", help="Not helpful"):
+            st.session_state.feedback[msg_index] = "down"
+            st.rerun()
+
+
+_VOICE_INPUT_HTML = """
+<div id="voice-input-root">
+  <div id="voice-status"></div>
+  <button id="voice-btn" type="button"
+    title="Uses your browser's own speech recognition (Chrome/Edge) - unlike the rest of this app, that audio is processed by Google/Microsoft's cloud, not locally.">
+    🎤
+  </button>
+</div>
+<style>
+  html, body { margin:0; padding:0; background:transparent; }
+  #voice-input-root {
+    display:flex; flex-direction:column; align-items:flex-end; justify-content:flex-end;
+    height:100%; font-family: -apple-system, "Segoe UI", sans-serif;
+  }
+  #voice-btn {
+    background:#4F46E5; color:white; border:none; border-radius:50%;
+    width:2.1rem; height:2.1rem; font-size:1rem; line-height:1; cursor:pointer; padding:0;
+    box-shadow: 0 1px 4px rgba(0,0,0,0.25);
+  }
+  #voice-btn:disabled { background:#B9B7D9; cursor:not-allowed; }
+  #voice-status {
+    display:none;
+    max-width: 190px;
+    background: white;
+    border: 1px solid #E2E1EC;
+    border-radius: 8px;
+    padding: 0.3rem 0.5rem;
+    font-size: 0.72rem;
+    color: #5B5870;
+    margin-bottom: 0.35rem;
+    box-shadow: 0 1px 4px rgba(0,0,0,0.15);
+  }
+</style>
+<script>
+(function() {
+  const btn = document.getElementById('voice-btn');
+  const status = document.getElementById('voice-status');
+  const SpeechRecognition = window.webkitSpeechRecognition || window.SpeechRecognition;
+
+  // Pin this component's own iframe (window.frameElement, reachable because
+  // it's same-origin) to float just left of the actual chat input textarea
+  // in the PARENT document. st.chat_input always docks itself separately at
+  // the very bottom of the page regardless of where it's called from, so
+  // there's no layout-based way to place a sibling widget next to it - this
+  // reads the textarea's on-screen position every so often and re-pins our
+  // box there, so it tracks it even if the page reflows (sidebar toggled,
+  // window resized).
+  function positionNextToChatInput() {
+    try {
+      const doc = window.parent.document;
+      const textarea = doc.querySelector('textarea[placeholder*="Ask a question"]');
+      const iframeEl = window.frameElement;
+      if (!textarea || !iframeEl) return;
+      const rect = textarea.getBoundingClientRect();
+      const boxWidth = 210, boxHeight = 90;
+      iframeEl.style.position = 'fixed';
+      iframeEl.style.zIndex = '999999';
+      iframeEl.style.border = 'none';
+      iframeEl.style.background = 'transparent';
+      iframeEl.style.width = boxWidth + 'px';
+      iframeEl.style.height = boxHeight + 'px';
+      iframeEl.style.left = (rect.left - boxWidth + 2) + 'px';
+      iframeEl.style.top = (rect.top + rect.height - boxHeight + 26) + 'px';
+    } catch (e) { /* parent not ready yet - next poll will retry */ }
+  }
+
+  positionNextToChatInput();
+  window.parent.addEventListener('resize', positionNextToChatInput);
+  setInterval(positionNextToChatInput, 700);
+
+  if (!SpeechRecognition) {
+    btn.disabled = true;
+    btn.title = 'Voice input needs Chrome or Edge.';
+    return;
+  }
+
+  const recognition = new SpeechRecognition();
+  recognition.lang = 'en-US';
+  recognition.interimResults = false;
+  recognition.maxAlternatives = 1;
+  let listening = false;
+
+  function showStatus(text) {
+    status.textContent = text;
+    status.style.display = 'block';
+    clearTimeout(showStatus._t);
+    showStatus._t = setTimeout(function() { status.style.display = 'none'; }, 5000);
+  }
+
+  function fillChatInput(text) {
+    try {
+      const doc = window.parent.document;
+      // Matched by placeholder substring (set in app.py's st.chat_input call)
+      // rather than a Streamlit test-id, since test-ids are more likely to
+      // change between Streamlit versions than this app's own placeholder text.
+      const textarea = doc.querySelector('textarea[placeholder*="Ask a question"]');
+      if (!textarea) {
+        showStatus('Could not find the chat box - please type it manually: "' + text + '"');
+        return;
+      }
+      const setter = Object.getOwnPropertyDescriptor(window.parent.HTMLTextAreaElement.prototype, 'value').set;
+      setter.call(textarea, text);
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+      textarea.focus();
+      showStatus('Heard: "' + text + '" - review, then press Enter to send.');
+    } catch (e) {
+      showStatus('Could not fill the chat box automatically - please type it manually: "' + text + '"');
+    }
+  }
+
+  btn.addEventListener('click', function() {
+    if (listening) return;
+    listening = true;
+    btn.textContent = '🔴';
+    status.style.display = 'none';
+    try {
+      recognition.start();
+    } catch (e) {
+      listening = false;
+      btn.textContent = '🎤';
+    }
+  });
+
+  recognition.onresult = function(event) {
+    fillChatInput(event.results[0][0].transcript);
+  };
+  recognition.onerror = function(event) {
+    showStatus('Voice input error: ' + event.error + ' (microphone permission needed).');
+  };
+  recognition.onend = function() {
+    listening = false;
+    btn.textContent = '🎤';
+  };
+})();
+</script>
+"""
+
+
+def _render_voice_input() -> None:
+    """
+    Render a microphone button that fills the chat input box using the
+    browser's own speech recognition (Chrome/Edge only - the Web Speech API
+    isn't supported in Firefox/Safari).
+
+    This is a deliberate, scoped exception to this project's local-first
+    design: unlike everything else in the app, the audio here is transcribed
+    by the browser vendor's own cloud service (Google/Microsoft), not
+    locally - Streamlit has no first-party offline speech-to-text widget.
+    Flagged here, and in the button's own hover tooltip, rather than silently
+    contradicting the "no data leaves your machine" claim made elsewhere in
+    this app.
+
+    There's no first-party bridge from browser JS back into a Streamlit
+    Python value for a plain components.html() block, so this works by
+    directly writing into the existing st.chat_input textarea's DOM node
+    (matched by its placeholder text) and dispatching an input event so
+    Streamlit's frontend picks up the change - the user still presses Enter
+    themselves to actually send it.
+
+    The button itself is repositioned (via JS, see _VOICE_INPUT_HTML) to
+    float next to that same textarea, since st.chat_input always docks
+    separately at the very bottom of the page regardless of where this
+    function is called from - there's no layout-based way to place it
+    beside the input otherwise.
+    """
+    components.html(_VOICE_INPUT_HTML, height=1)
 
 
 def main():
@@ -886,6 +1180,18 @@ def main():
                 placeholder="https://example.com",
                 key="url_input"
             )
+            crawl_site = st.checkbox(
+                "Also crawl linked pages (same site)",
+                key="crawl_site",
+                help=f"Follows same-domain links from the URL above, up to {MAX_CRAWL_PAGES} pages"
+            )
+            max_crawl_pages = 5
+            if crawl_site:
+                max_crawl_pages = st.number_input(
+                    "Max pages to crawl",
+                    min_value=2, max_value=MAX_CRAWL_PAGES, value=5, step=1,
+                    key="max_crawl_pages"
+                )
             add_url_button = st.button("➕ Add Website", type="primary", use_container_width=True)
 
         with st.container(border=True):
@@ -966,6 +1272,13 @@ def main():
                 st.caption(f"😊 {pos_pct:.0f}% · 😐 {neu_pct:.0f}% · 😔 {neg_pct:.0f}%")
             else:
                 st.caption("Send a message to see your sentiment breakdown here.")
+
+            total_rated = len(st.session_state.feedback)
+            if total_rated > 0:
+                up_count = sum(1 for v in st.session_state.feedback.values() if v == "up")
+                quality_pct = up_count / total_rated * 100
+                st.caption(f"👍 Answer quality: {quality_pct:.0f}% ({total_rated} rated)")
+
             if st.session_state.user_name:
                 st.caption(f"👤 Chatting with: {st.session_state.user_name}")
 
@@ -975,6 +1288,7 @@ def main():
                     "start_time": st.session_state.conversation_start.isoformat(),
                     "messages": st.session_state.messages,
                     "sentiment_summary": st.session_state.sentiment_history,
+                    "feedback": {str(idx): vote for idx, vote in st.session_state.feedback.items()},
                 }
                 st.download_button(
                     "💾 Export Chat",
@@ -1002,6 +1316,8 @@ def main():
             with col_a:
                 if st.button("🗑️ Clear Chat", use_container_width=True):
                     st.session_state.messages = []
+                    st.session_state.feedback = {}
+                    st.session_state.current_followups = []
                     st.session_state.user_name = None
                     st.session_state.sentiment_history = {"positive": 0, "negative": 0, "neutral": 0}
                     st.session_state.conversation_start = datetime.now()
@@ -1013,6 +1329,8 @@ def main():
                     st.session_state.collection_name = None
                     st.session_state.sources = []
                     st.session_state.messages = []
+                    st.session_state.feedback = {}
+                    st.session_state.current_followups = []
                     st.rerun()
     
     # Main content area
@@ -1024,22 +1342,46 @@ def main():
         elif not validators.url(url_input):
             st.error("❌ Invalid URL format. Please enter a valid URL (e.g., https://example.com)")
         else:
-            with st.spinner(f"🔄 Adding {url_input}..."):
+            spinner_msg = f"🔄 Crawling {url_input}..." if crawl_site else f"🔄 Adding {url_input}..."
+            with st.spinner(spinner_msg):
                 try:
-                    with st.status("Adding website to knowledge base...", expanded=True) as status:
-                        st.write("📥 Downloading content...")
-                        scraped_text = scrape_website(url_input)
-                        st.write(f"✅ Extracted {len(scraped_text)} characters")
+                    if crawl_site:
+                        with st.status(f"Crawling up to {max_crawl_pages} page(s)...", expanded=True) as status:
+                            st.write("🕸️ Discovering and fetching same-site pages...")
+                            pages = crawl_website(url_input, int(max_crawl_pages))
+                            if not pages:
+                                raise Exception("No usable content found while crawling this site")
 
-                        st.write("🔪 Chunking & embedding...")
-                        chunk_count = add_source_to_knowledge_base(scraped_text, url_input)
-                        upsert_source_record(url_input, "url", chunk_count)
-                        st.write(f"✅ Added {chunk_count} chunks")
+                            total_chunks = 0
+                            for page_url, page_text in pages:
+                                chunk_count = add_source_to_knowledge_base(page_text, page_url)
+                                upsert_source_record(page_url, "url", chunk_count)
+                                total_chunks += chunk_count
+                                st.write(f"✅ {page_url} — {chunk_count} chunks")
 
-                        status.update(label="✅ Website added!", state="complete")
+                            status.update(
+                                label=f"✅ Crawled {len(pages)} page(s), {total_chunks} chunks total!",
+                                state="complete"
+                            )
+                        success_msg = f"✅ Added {len(pages)} page(s) from {url_input}"
+                    else:
+                        with st.status("Adding website to knowledge base...", expanded=True) as status:
+                            st.write("📥 Downloading content...")
+                            scraped_text = scrape_website(url_input)
+                            st.write(f"✅ Extracted {len(scraped_text)} characters")
+
+                            st.write("🔪 Chunking & embedding...")
+                            chunk_count = add_source_to_knowledge_base(scraped_text, url_input)
+                            upsert_source_record(url_input, "url", chunk_count)
+                            st.write(f"✅ Added {chunk_count} chunks")
+
+                            status.update(label="✅ Website added!", state="complete")
+                        success_msg = f"✅ Added: {url_input}"
 
                     st.session_state.messages = []  # Reset chat since the knowledge base changed
-                    st.success(f"✅ Added: {url_input}")
+                    st.session_state.feedback = {}
+                    st.session_state.current_followups = []
+                    st.success(success_msg)
                     st.rerun()
 
                 except Exception as e:
@@ -1073,6 +1415,8 @@ def main():
                         st.code(traceback.format_exc())
 
             st.session_state.messages = []  # Reset chat since the knowledge base changed
+            st.session_state.feedback = {}
+            st.session_state.current_followups = []
             if not had_error:
                 st.success(f"✅ Added {len(uploaded_pdfs)} PDF(s)")
             st.rerun()
@@ -1123,14 +1467,17 @@ def main():
                 st.caption("Add more content to see the embedding map (need at least 2 chunks).")
 
     # Display chat history
-    for message in st.session_state.messages:
+    for idx, message in enumerate(st.session_state.messages):
         with st.chat_message(message["role"]):
             st.markdown(message["content"])
+            if message["role"] == "assistant":
+                _render_feedback_buttons(idx)
 
     # Resolve this turn's prompt: a pending "Summarize" click, a clicked
     # follow-up suggestion, or normal typed input — in that priority order.
     # st.chat_input is always called (it must be, to stay rendered/pinned to
     # the bottom), even on turns where its value ends up unused.
+    _render_voice_input()
     typed_prompt = st.chat_input(f"Ask a question... [{mode_badge} mode]")
     pending_action = st.session_state.pop("pending_action", None)
     pending_prompt = st.session_state.pop("pending_prompt", None)
@@ -1142,6 +1489,8 @@ def main():
         prompt = pending_prompt or typed_prompt
 
     if prompt:
+        st.session_state.current_followups = []  # this turn's question supersedes any pending suggestions
+
         # Add user message to chat history
         st.session_state.messages.append({"role": "user", "content": prompt})
 
@@ -1172,6 +1521,7 @@ def main():
                             stream_summary(selected_model, source_name, docs, st.session_state.temperature)
                         )
                     st.session_state.messages.append({"role": "assistant", "content": answer})
+                    _render_feedback_buttons(len(st.session_state.messages) - 1)
 
                 except Exception as e:
                     error_msg = f"❌ Error summarizing: {str(e)}"
@@ -1200,7 +1550,8 @@ def main():
                                 st.markdown("---")
 
                     st.session_state.messages.append({"role": "assistant", "content": answer})
-                    _render_followup_chips(selected_model, prompt, answer)
+                    _render_feedback_buttons(len(st.session_state.messages) - 1)
+                    _prepare_followups(selected_model, prompt, answer)
 
                 except Exception as e:
                     error_msg = f"❌ Error generating response: {str(e)}"
@@ -1218,7 +1569,8 @@ def main():
                         )
                     )
                     st.session_state.messages.append({"role": "assistant", "content": answer})
-                    _render_followup_chips(selected_model, prompt, answer)
+                    _render_feedback_buttons(len(st.session_state.messages) - 1)
+                    _prepare_followups(selected_model, prompt, answer)
 
                 except Exception as e:
                     error_msg = f"❌ Error generating response: {str(e)}"
@@ -1248,6 +1600,7 @@ def main():
 
                         st.markdown(answer)
                         st.session_state.messages.append({"role": "assistant", "content": answer})
+                        _render_feedback_buttons(len(st.session_state.messages) - 1)
 
                     except Exception as e:
                         error_msg = f"❌ Error searching content: {str(e)}"
@@ -1259,6 +1612,11 @@ def main():
                 answer = rule_based_reply(prompt, st.session_state.user_name, sentiment)
                 st.markdown(answer)
                 st.session_state.messages.append({"role": "assistant", "content": answer})
+                _render_feedback_buttons(len(st.session_state.messages) - 1)
+
+    # Rendered unconditionally (not nested in `if prompt:`) so a chip click is
+    # registered on the very next rerun instead of silently vanishing.
+    _render_followup_chips()
 
     # Onboarding info — shown until the knowledge base has at least one source
     if not has_kb:
